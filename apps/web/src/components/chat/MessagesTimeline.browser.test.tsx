@@ -1,5 +1,6 @@
+import { injectHtmlRenderBootstrap } from "@t3tools/shared/htmlRender";
 import { AudioPreview } from "../files/AudioPreview";
-import { page, userEvent } from "vite-plus/test/browser";
+import { cdp, page, userEvent } from "vite-plus/test/browser";
 import { RegistryContext } from "@effect/atom-react";
 import {
   ComposerContextId,
@@ -105,6 +106,7 @@ vi.mock(import("~/assets/assetUrls"), async (original) => {
   const actual = await original();
   return {
     ...actual,
+    useAssetUrlRefresh: () => async () => stubbedAsset.url,
     useAssetUrlState: ((...args: Parameters<typeof actual.useAssetUrlState>) =>
       args[1] === null
         ? { _tag: "Loading" }
@@ -119,6 +121,14 @@ vi.mock(import("~/assets/assetUrls"), async (original) => {
         : actual.useAssetUrls(...args)) as typeof actual.useAssetUrls,
   };
 });
+
+vi.mock(import("~/assets/longLivedAssetUrls"), () => ({
+  useLongLivedAssetUrl: () => ({
+    _tag: "Success",
+    url: stubbedAsset.url,
+    expiresAt: Number.MAX_SAFE_INTEGER,
+  }),
+}));
 
 const previewAccess = vi.hoisted(() => ({ granted: false }));
 vi.mock(import("~/browser/previewRuntime"), async (original) => {
@@ -1935,4 +1945,61 @@ it("keeps concurrent approvals actionable outside collapsed work and restores se
     .element(screen.getByRole("button", { name: approvals[0]!.detail!, exact: true }))
     .toBeVisible();
   await expect.element(screen.getByText("Open the current tab", { exact: true })).toBeVisible();
+});
+
+it("scrolls past a rendered HTML frame and back through a two-column transcript", async () => {
+  setup();
+  await page.viewport(1280, 720);
+  const html = injectHtmlRenderBootstrap("<main style='height:440px'>Rendered report</main>");
+  const src = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+  stubbedAsset.url = src;
+  onTestFinished(() => {
+    URL.revokeObjectURL(src);
+    stubbedAsset.url = "";
+    localStorage.removeItem("t3code:two-column-thread");
+  });
+  const entries: Entry[] = [
+    {
+      kind: "html-render",
+      id: "report",
+      createdAt: CREATED_AT,
+      runId: null,
+      htmlRender: { attachmentId: "report.html", title: "Report", height: 120 },
+    },
+    ...Array.from({ length: 60 }, (_, i) =>
+      message(`Reply ${i}`, { role: "assistant" }, `reply-${i}`),
+    ),
+  ];
+  await using screen = await renderElement(
+    <div
+      style={
+        { width: 1000, height: 300, "--html-preview-lane-width": "900px" } as React.CSSProperties
+      }
+    >
+      <MessagesTimeline {...baseProps()} allowTwoColumns timelineEntries={entries} />
+    </div>,
+  );
+  await screen.getByRole("button", { name: "Two-column thread view" }).click();
+  const iframe = screen.getByTitle("Report").element();
+  const viewport = screen.container.querySelector<HTMLElement>("[data-workspace-focus-default]")!;
+  const rect = viewport.getBoundingClientRect();
+  await vi.waitFor(() => expect(iframe.getBoundingClientRect().height).toBeGreaterThanOrEqual(440));
+  const report = iframe.getBoundingClientRect();
+  expect(report.width).toBeLessThan(rect.width / 2);
+  const frame = window.frameElement?.getBoundingClientRect();
+  const wheel = (x: number, y: number, deltaY: number) =>
+    cdp().send("Input.dispatchMouseEvent", {
+      type: "mouseWheel",
+      x: x + (frame?.left ?? 0),
+      y: y + (frame?.top ?? 0),
+      deltaX: 0,
+      deltaY,
+    });
+  const x = report.left + report.width / 2;
+  const y = Math.max(report.top, rect.top) + 20;
+  expect(document.elementFromPoint(x, y)).toBe(iframe);
+  await wheel(x, y, 700);
+  await vi.waitFor(() => expect(viewport.scrollTop).toBeGreaterThan(report.height));
+  await wheel(rect.left + rect.width * 0.75, rect.top + 80, -700);
+  await vi.waitFor(() => expect(viewport.scrollTop).toBe(0));
 });
